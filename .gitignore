@@ -1,0 +1,5 @@
+approved_plan.json
+tareas_approved_*.xlsx
+__pycache__/
+*.pyc
+.env
