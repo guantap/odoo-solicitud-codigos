@@ -15,6 +15,7 @@ import os
 import re
 import sys
 import json
+import unicodedata
 import xmlrpc.client
 from datetime import datetime, timezone
 
@@ -31,6 +32,18 @@ STAGE_CREADOS = int(os.environ.get("ODOO_STAGE_CREADOS", "83"))
 
 PLAN_PATH = "approved_plan.json"
 EXTRA_FIELDS_COPY = ["x_studio_intencion_de_compra", "x_studio_ocasion_de_compra", "x_studio_genero"]
+
+# -------- Barcode corto --------
+def barcode_corto(codigo):
+    """Barcode que el escáner sí lee en etiqueta de 2": la nomenclatura sin '.00' final,
+    sin tildes ni Ñ, y solo letras y números (sin '-', '/', '.', '%', '#' ni espacios).
+    Ej.: GUA-CAJ-CUB-PEQ-01.50 -> GUACAJCUBPEQ0150 · DOT-GRI-IMA-REG-07.00 -> DOTGRIIMAREG07.
+    Regla probada con Xibal (29-sep-2026) y el stand del Grinch (26-nov-2026): los barcodes
+    largos salen con barras demasiado finas y no pitan. El `name` conserva la nomenclatura
+    completa con el precio; la auditoría de precios debe leer `name`, no `barcode`."""
+    s = re.sub(r"\.00$", "", (codigo or "").strip().upper())
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    return re.sub(r"[^A-Z0-9]", "", s)
 
 # -------- Odoo client --------
 def odoo_login():
@@ -157,8 +170,11 @@ def cmd_extract():
         desc = t.get("description") or ""
         marca = extract_from_desc(desc, ["Proveedor/Marca", "Proveedor / Marca", "Proveedor", "Marca"])
         precio = parse_price(extract_from_desc(desc, ["Precio sugerido", "Precio Sugerido", "Precio"]))
-        list_price = round(precio / 1.13, 3)
-        coste = round(list_price * 0.72, 3)
+        # 6 decimales: decimal.precision "Product Price" = 6 desde 22-jul-2026.
+        # Con 3 decimales la base queda truncada y el IVA descuadra al multiplicar
+        # (ej. 28.00/1.13 = 24.779 -> a 19 uds Odoo cobra $531.99 en vez de $532.00).
+        list_price = round(precio / 1.13, 6)
+        coste = round(list_price * 0.72, 6)
         base_rows.append({
             "task_id": t["id"],
             "codigo": t.get("x_studio_nomenclatura_sugerida") or "",
@@ -207,8 +223,9 @@ def cmd_extract():
                 "default_code", "barcode", "Marca",
                 "available_in_pos", "is_storable", "invoice_policy", "purchase_ok", "task_id"])
     for p in final_products:
+        p["barcode"] = barcode_corto(p["codigo"])
         ws2.append([p["codigo"], "consu", p["list_price"], p["coste"],
-                    p["nombre"], p["codigo"], p["marca"],
+                    p["nombre"], p["barcode"], p["marca"],
                     True, True, "order", True, p["variant_of_task"]])
 
     for ws in (ws1, ws2, ws3):
@@ -287,6 +304,21 @@ def cmd_apply():
             print(f"   - Marca '{b}' no existe en {m}")
         sys.exit(2)
 
+    # Barcode corto: repetidos dentro del plan o ya usados en Odoo (incluye archivados) -> abortar
+    for p in final_products:
+        p["barcode"] = p.get("barcode") or barcode_corto(p["codigo"])
+    bcs = [p["barcode"] for p in final_products]
+    repetidos = sorted({b for b in bcs if bcs.count(b) > 1})
+    usados = call("product.product", "search_read",
+                  [["barcode", "in", bcs], ["active", "in", [True, False]]], fields=["name", "barcode"])
+    if repetidos or usados:
+        print("\n❌ ABORT — barcodes en conflicto:")
+        for b in repetidos:
+            print(f"   - '{b}' se repite dentro del plan")
+        for u in usados:
+            print(f"   - '{u['barcode']}' ya lo usa {u['name']}")
+        sys.exit(3)
+
     created = 0
     for p in final_products:
         bm = brand_map[p["marca"]]
@@ -297,7 +329,7 @@ def cmd_apply():
             "list_price": p["list_price"],
             "standard_price": p["coste"],
             "default_code": p["nombre"],
-            "barcode": p["codigo"],
+            "barcode": p["barcode"],
             "categ_id": bm["categ_id"],
             "available_in_pos": True,
             "pos_categ_ids": [(6, 0, [bm["pos_categ_id"]])],
